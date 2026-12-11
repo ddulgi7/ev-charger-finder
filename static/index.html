@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>전기차 충전소 찾기</title>
+  <style>
+    body { max-width: 720px; margin: 24px auto; padding: 0 16px; font-family: system-ui, "Malgun Gothic", sans-serif; }
+    fieldset { border: 1px solid #ccc; margin-bottom: 12px; }
+    legend { font-weight: bold; }
+    select, button { padding: 6px 8px; font: inherit; margin: 2px 0; }
+    #detail { width: 100%; }
+    label { display: inline-block; margin: 2px 12px 2px 0; }
+    #find { width: 100%; padding: 10px; }
+    .sub { color: #666; font-size: 14px; }
+    .best { border: 2px solid #16a34a; padding: 8px 12px; margin: 12px 0; }
+    details { border-bottom: 1px solid #ddd; padding: 8px 0; }
+    summary { cursor: pointer; }
+    table { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 14px; }
+    th, td { text-align: left; padding: 3px 6px; border-bottom: 1px solid #eee; }
+    tr.no { color: #aaa; }
+  </style>
+</head>
+<body>
+  <h2>전기차 충전소 찾기</h2>
+
+  <fieldset>
+    <legend>1. 내 위치</legend>
+    <select id="city"><option value="">시 선택</option></select>
+    <select id="district" disabled><option value="">구 선택</option></select>
+    <select id="road" disabled><option value="">로 선택</option></select>
+    <select id="detail" disabled><option value="">세부주소 선택</option></select>
+  </fieldset>
+
+  <fieldset>
+    <legend>2. 내 전기차 충전 타입 (여러 개 선택 가능)</legend>
+    <div id="types"></div>
+    <div>충전 속도:
+      <select id="speed"><option value="">상관없음</option></select>
+    </div>
+  </fieldset>
+
+  <button id="find">가까운 충전소 찾기</button>
+  <p id="msg" class="sub"></p>
+  <div id="result"></div>
+
+  <script>
+    const $ = (id) => document.getElementById(id);
+    const CLOSENESS = ["같은 주소", "같은 도로", "인근 도로", "같은 구", "다른 구"];
+
+    function el(tag, text, className) {
+      const n = document.createElement(tag);
+      if (text != null) n.textContent = text;
+      if (className) n.className = className;
+      return n;
+    }
+
+    async function getJSON(url) {
+      const res = await fetch(url);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error);
+      return data;
+    }
+
+    function fillSelect(select, values, placeholder) {
+      select.replaceChildren(new Option(placeholder, ""));
+      for (const v of values) select.append(new Option(v, v));
+      select.disabled = values.length === 0;
+    }
+
+    function chosenTypes() {
+      return [...document.querySelectorAll("#types input:checked")].map((c) => c.value);
+    }
+
+    // 충전소 세부 정보: 운영기관, 주소, 이용시간, 시설, 충전기 목록
+    async function showDetail(container, stationId, query) {
+      const d = await getJSON(`/api/stations/${stationId}?${query}`);
+      container.append(
+        el("div", `운영기관: ${d.operator_name}`),
+        el("div", `주소: ${d.address}`, "sub"),
+        el("div", `이용시간: ${d.available_hours ?? "정보 없음"}`, "sub"),
+        el("div", `시설: ${d.major_category} · ${d.minor_category}`, "sub"));
+      const table = el("table");
+      const head = table.insertRow();
+      for (const h of ["내 차", "번호", "속도", "출력", "방식", "지원 타입"]) head.append(el("th", h));
+      for (const c of d.chargers) {
+        const row = table.insertRow();
+        if (!c.usable) row.className = "no";
+        for (const v of [c.usable ? "✔ 가능" : "불가", c.charger_number, c.charging_speed ?? "-",
+                         c.charging_power_kw != null ? `${c.charging_power_kw}kW` : "-",
+                         c.charging_mode ?? "-", c.types]) {
+          row.append(el("td", v));
+        }
+      }
+      container.append(table);
+    }
+
+    function title(s) {
+      const t = el("span");
+      t.append(el("b", s.station_name), " ",
+               el("span", `[${CLOSENESS[s.closeness]}] 사용 가능 충전기 ${s.usable_count}/${s.charger_count}대`, "sub"));
+      return t;
+    }
+
+    async function find() {
+      const types = chosenTypes();
+      if (!$("detail").value) return ($("msg").textContent = "내 위치를 끝까지 선택해 주세요.");
+      if (types.length === 0) return ($("msg").textContent = "충전 타입을 하나 이상 선택해 주세요.");
+
+      const query = new URLSearchParams({ types: types.join(","), speed: $("speed").value });
+      const loc = new URLSearchParams({ city: $("city").value, district: $("district").value, detail: $("detail").value });
+      $("result").replaceChildren();
+      $("msg").textContent = "찾는 중…";
+      const list = await getJSON(`/api/nearest?${loc}&${query}`);
+      if (list.length === 0) return ($("msg").textContent = "조건에 맞는 충전소가 없습니다.");
+      $("msg").textContent = "주소 기준으로 가까운 순서입니다 (같은 주소 → 같은 도로 → 인근 도로 → 같은 구 → 다른 구).";
+
+      const [best, ...rest] = list;
+      const box = el("div", null, "best");
+      box.append(el("div", "가장 가까운 충전소", "sub"), title(best));
+      $("result").append(box);
+      await showDetail(box, best.station_id, query);
+
+      if (rest.length) $("result").append(el("h4", "다른 후보"));
+      for (const s of rest) {
+        const det = el("details");
+        const sum = el("summary");
+        sum.append(title(s));
+        det.append(sum);
+        det.addEventListener("toggle", () => {
+          if (det.open && !det.dataset.loaded) {
+            det.dataset.loaded = "1";
+            showDetail(det, s.station_id, query).catch((e) => det.append(el("div", e.message)));
+          }
+        }, { once: false });
+        $("result").append(det);
+      }
+    }
+
+    // 시 → 구 → 로 → 세부주소: 위를 바꾸면 아래 선택은 비운다
+    $("city").addEventListener("change", async () => {
+      fillSelect($("road"), [], "로 선택");
+      fillSelect($("detail"), [], "세부주소 선택");
+      const v = $("city").value;
+      fillSelect($("district"), v ? await getJSON(`/api/districts?city=${encodeURIComponent(v)}`) : [], "구 선택");
+    });
+    $("district").addEventListener("change", async () => {
+      fillSelect($("detail"), [], "세부주소 선택");
+      const p = new URLSearchParams({ city: $("city").value, district: $("district").value });
+      fillSelect($("road"), $("district").value ? await getJSON(`/api/roads?${p}`) : [], "로 선택");
+    });
+    $("road").addEventListener("change", async () => {
+      const p = new URLSearchParams({ city: $("city").value, district: $("district").value, road: $("road").value });
+      fillSelect($("detail"), $("road").value ? await getJSON(`/api/details?${p}`) : [], "세부주소 선택");
+    });
+    $("find").addEventListener("click", () => find().catch((e) => ($("msg").textContent = `오류: ${e.message}`)));
+
+    getJSON("/api/options").then((o) => {
+      fillSelect($("city"), o.cities, "시 선택");
+      for (const t of o.types) {
+        const label = el("label");
+        const box = el("input");
+        box.type = "checkbox";
+        box.value = t.type_id;
+        label.append(box, " " + t.type_name);
+        $("types").append(label);
+      }
+      for (const s of o.speeds) $("speed").append(new Option(s, s));
+    }).catch((e) => ($("msg").textContent = `오류: ${e.message}`));
+  </script>
+</body>
+</html>

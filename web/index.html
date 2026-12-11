@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>전기차 충전소 찾기</title>
+  <meta name="claude:search" content="서울 전기차 충전소 찾기 페이지입니다. 시, 구, 도로명, 세부주소로 내 위치를 고르고 내 차의 충전 타입(DC콤보, AC완속, NACS 등)을 고르면 주소 기준으로 가장 가까운 충전소와 충전기 목록, 운영기관을 보여줍니다. 흰 바탕의 간단한 선택형 화면입니다. EV 충전소 검색, 충전기 위치 안내.">
+  <link rel="manifest" href="manifest.webmanifest">
+  <meta name="theme-color" content="#16a34a">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <style>
+    :root { color-scheme: light dark; --bg: light-dark(#fff, #16181d); --ink: light-dark(#1f2328, #e6e6e6);
+            --sub: light-dark(#666, #a0a4ab); --line: light-dark(#ddd, #3a3d44); --ok: light-dark(#16a34a, #4ade80); }
+    :root[data-theme=light] { color-scheme: light; }
+    :root[data-theme=dark] { color-scheme: dark; }
+    * { box-sizing: border-box; min-width: 0; }
+    body { max-width: 720px; margin: 24px auto; padding: 0 16px; background: var(--bg); color: var(--ink);
+           font: 16px/1.5 system-ui, "Malgun Gothic", sans-serif; overflow-x: clip; }
+    fieldset { border: 1px solid var(--line); margin: 0 0 12px; }
+    legend { font-weight: bold; }
+    select, button { padding: 8px; font: inherit; margin: 2px 0; min-height: 44px; }
+    #detail { width: 100%; }
+    label { display: inline-flex; align-items: center; gap: 4px; margin: 2px 12px 2px 0; min-height: 36px; }
+    #find { width: 100%; }
+    .sub { color: var(--sub); font-size: 14px; }
+    .best { border: 2px solid var(--ok); padding: 8px 12px; margin: 12px 0; }
+    details { border-bottom: 1px solid var(--line); padding: 8px 0; }
+    summary { cursor: pointer; }
+    .scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 14px; }
+    th, td { text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+    tr.no { color: var(--sub); }
+  </style>
+</head>
+<body>
+  <h2>전기차 충전소 찾기</h2>
+  <p id="msg" class="sub">데이터 불러오는 중…</p>
+
+  <fieldset>
+    <legend>1. 내 위치</legend>
+    <select id="city" disabled><option value="">시 선택</option></select>
+    <select id="district" disabled><option value="">구 선택</option></select>
+    <select id="road" disabled><option value="">로 선택</option></select>
+    <select id="detail" disabled><option value="">세부주소 선택</option></select>
+  </fieldset>
+
+  <fieldset>
+    <legend>2. 내 전기차 충전 타입 (여러 개 선택 가능)</legend>
+    <div id="types"></div>
+    <div>충전 속도:
+      <select id="speed"><option value="">상관없음</option></select>
+    </div>
+  </fieldset>
+
+  <button id="find" disabled>가까운 충전소 찾기</button>
+  <div id="result"></div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.13.0/sql-asm.js" crossorigin="anonymous"></script>
+  <script>
+  {
+    const $ = (id) => document.getElementById(id);
+    const CLOSENESS = ["같은 주소", "같은 도로", "인근 도로", "같은 구", "다른 구"];
+    const ROAD_SQL = "COALESCE(road_base, '기타')";
+    const RESULT_LIMIT = 10;
+
+    // 원본 노트북 스키마에서 화면에 필요한 컬럼만 + 주소 분해 테이블
+    const SCHEMA = `
+      CREATE TABLE facility_category (facility_id TEXT PRIMARY KEY, major_category TEXT, minor_category TEXT);
+      CREATE TABLE charging_operator (operator_id TEXT PRIMARY KEY, operator_name TEXT);
+      CREATE TABLE charging_station (station_id TEXT PRIMARY KEY, station_name TEXT, facility_id TEXT,
+                                     address TEXT, operator_id TEXT, available_hours TEXT);
+      CREATE TABLE charger (charger_id TEXT PRIMARY KEY, station_id TEXT, charger_number TEXT,
+                            charging_speed TEXT, charging_power_kw REAL, charging_mode TEXT);
+      CREATE TABLE charger_type (type_id TEXT PRIMARY KEY, type_name TEXT);
+      CREATE TABLE charger_support_type (charger_id TEXT, type_id TEXT, PRIMARY KEY (charger_id, type_id));
+      CREATE TABLE station_location (station_id TEXT PRIMARY KEY, city TEXT, district TEXT, detail TEXT,
+                                     road TEXT, road_base TEXT, road_no INTEGER, bldg_no INTEGER);`;
+    const INDEXES = `
+      CREATE INDEX idx_charger_station ON charger (station_id);
+      CREATE INDEX idx_location ON station_location (city, district, road_base);`;
+    const TABLES = ["facility_category", "charging_operator", "charging_station", "charger",
+                    "charger_type", "charger_support_type", "station_location"];
+
+    let db;
+
+    function rows(sql, params = {}) {
+      const stmt = db.prepare(sql);
+      stmt.bind(params);
+      const out = [];
+      while (stmt.step()) out.push(stmt.getAsObject());
+      stmt.free();
+      return out;
+    }
+    const column = (sql, params) => rows(sql, params).map((r) => Object.values(r)[0]);
+
+    // 진행 상황(받은 MB)을 보여주며 JSON 받기
+    let received = 0;
+    async function fetchJSON(name) {
+      const res = await fetch(`data/${name}.json`);
+      if (!res.ok) throw new Error(`${name}.json 을 받지 못했습니다`);
+      const reader = res.body.getReader();
+      const chunks = [];
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.length;
+        $("msg").textContent = `데이터 불러오는 중… ${(received / 1e6).toFixed(1)} MB`;
+      }
+      return JSON.parse(await new Blob(chunks).text());
+    }
+
+    async function loadDatabase() {
+      const SQL = await initSqlJs();
+      const data = await Promise.all(TABLES.map(fetchJSON));
+      $("msg").textContent = "데이터베이스 만드는 중…";
+      await new Promise((r) => setTimeout(r, 30)); // 문구가 먼저 그려지게
+      db = new SQL.Database();
+      db.run(SCHEMA);
+      db.run("BEGIN");
+      TABLES.forEach((table, i) => {
+        const marks = data[i][0].map(() => "?").join(", ");
+        const stmt = db.prepare(`INSERT INTO ${table} VALUES (${marks})`);
+        for (const row of data[i]) stmt.run(row);
+        stmt.free();
+      });
+      db.run("COMMIT");
+      db.run(INDEXES);
+    }
+
+    // '내 차가 쓸 수 있는 충전기' 조건: 고른 타입 중 하나를 지원 (+ 충전속도 일치)
+    function compatible(types, speed) {
+      const params = {};
+      types.forEach((t, i) => (params[`:t${i}`] = t));
+      let sql = `EXISTS (SELECT 1 FROM charger_support_type m WHERE m.charger_id = c.charger_id
+                 AND m.type_id IN (${types.map((_, i) => `:t${i}`).join(", ")}))`;
+      if (speed) { sql += " AND c.charging_speed = :speed"; params[":speed"] = speed; }
+      return [sql, params];
+    }
+
+    function nearest(city, district, detail, types, speed) {
+      const me = rows(`SELECT road, road_base, road_no, bldg_no FROM station_location
+                       WHERE city = :city AND district = :district AND detail = :detail LIMIT 1`,
+                      { ":city": city, ":district": district, ":detail": detail })[0];
+      if (!me) return [];
+      const [cond, condParams] = compatible(types, speed);
+      // 데이터에 좌표가 없어서 주소로 판단: 같은 주소 > 같은 도로 > 인근 도로 > 같은 구 > 다른 구
+      return rows(`
+        WITH ranked AS (
+          SELECT l.*,
+                 CASE WHEN l.district = :district AND l.detail = :detail THEN 0
+                      WHEN l.district = :district AND l.road = :road      THEN 1
+                      WHEN l.district = :district AND l.road_base = :base THEN 2
+                      WHEN l.district = :district                         THEN 3
+                      ELSE 4 END AS closeness
+          FROM station_location AS l
+          WHERE l.city = :city
+        )
+        SELECT s.station_id, s.station_name, k.closeness,
+               (SELECT COUNT(*) FROM charger c WHERE c.station_id = s.station_id) AS charger_count,
+               (SELECT COUNT(*) FROM charger c WHERE c.station_id = s.station_id AND ${cond}) AS usable_count
+        FROM ranked AS k
+        JOIN charging_station AS s ON s.station_id = k.station_id
+        WHERE usable_count > 0
+        ORDER BY k.closeness,
+                 CASE k.closeness
+                      WHEN 1 THEN ABS(k.bldg_no - :bldg)
+                      WHEN 2 THEN ABS(k.road_no - :road_no) * 10000 + ABS(k.bldg_no - :bldg)
+                 END NULLS LAST,
+                 s.station_name, s.station_id
+        LIMIT ${RESULT_LIMIT}`,
+        { ...condParams, ":city": city, ":district": district, ":detail": detail, ":road": me.road,
+          ":base": me.road_base, ":road_no": me.road_no, ":bldg": me.bldg_no });
+    }
+
+    function stationDetail(id, types, speed) {
+      const s = rows(`
+        SELECT s.station_name, s.address, s.available_hours, f.major_category, f.minor_category, o.operator_name
+        FROM charging_station AS s
+        JOIN facility_category AS f ON f.facility_id = s.facility_id
+        JOIN charging_operator AS o ON o.operator_id = s.operator_id
+        WHERE s.station_id = :id`, { ":id": id })[0];
+      const [cond, condParams] = compatible(types, speed);
+      s.chargers = rows(`
+        SELECT c.charger_number, c.charging_speed, c.charging_power_kw, c.charging_mode,
+               (SELECT GROUP_CONCAT(t.type_name, ', ') FROM charger_support_type m
+                JOIN charger_type t ON t.type_id = m.type_id WHERE m.charger_id = c.charger_id) AS types,
+               CASE WHEN ${cond} THEN 1 ELSE 0 END AS usable
+        FROM charger AS c
+        WHERE c.station_id = :id
+        ORDER BY usable DESC, c.charger_number, c.charger_id`, { ...condParams, ":id": id });
+      return s;
+    }
+
+    // ---- 화면 ----
+    function el(tag, text, className) {
+      const n = document.createElement(tag);
+      if (text != null) n.textContent = text;
+      if (className) n.className = className;
+      return n;
+    }
+
+    function fillSelect(select, values, placeholder) {
+      select.replaceChildren(new Option(placeholder, ""));
+      for (const v of values) select.append(new Option(v, v));
+      select.disabled = values.length === 0;
+    }
+
+    function showDetail(container, id, types, speed) {
+      const d = stationDetail(id, types, speed);
+      container.append(
+        el("div", `운영기관: ${d.operator_name}`),
+        el("div", `주소: ${d.address}`, "sub"),
+        el("div", `이용시간: ${d.available_hours ?? "정보 없음"}`, "sub"),
+        el("div", `시설: ${d.major_category} · ${d.minor_category}`, "sub"));
+      const table = el("table");
+      const head = table.insertRow();
+      for (const h of ["내 차", "번호", "속도", "출력", "방식", "지원 타입"]) head.append(el("th", h));
+      for (const c of d.chargers) {
+        const row = table.insertRow();
+        if (!c.usable) row.className = "no";
+        for (const v of [c.usable ? "✔ 가능" : "불가", c.charger_number, c.charging_speed ?? "-",
+                         c.charging_power_kw != null ? `${c.charging_power_kw}kW` : "-",
+                         c.charging_mode ?? "-", c.types]) row.append(el("td", v));
+      }
+      const wrap = el("div", null, "scroll");
+      wrap.append(table);
+      container.append(wrap);
+    }
+
+    function title(s) {
+      const t = el("span");
+      t.append(el("b", s.station_name), " ",
+               el("span", `[${CLOSENESS[s.closeness]}] 사용 가능 충전기 ${s.usable_count}/${s.charger_count}대`, "sub"));
+      return t;
+    }
+
+    function find() {
+      const types = [...document.querySelectorAll("#types input:checked")].map((c) => c.value);
+      const speed = $("speed").value;
+      if (!$("detail").value) return ($("msg").textContent = "내 위치를 끝까지 선택해 주세요.");
+      if (types.length === 0) return ($("msg").textContent = "충전 타입을 하나 이상 선택해 주세요.");
+
+      $("result").replaceChildren();
+      const list = nearest($("city").value, $("district").value, $("detail").value, types, speed);
+      if (list.length === 0) return ($("msg").textContent = "조건에 맞는 충전소가 없습니다.");
+      $("msg").textContent = "주소 기준으로 가까운 순서입니다 (같은 주소 → 같은 도로 → 인근 도로 → 같은 구 → 다른 구).";
+
+      const [best, ...rest] = list;
+      const box = el("div", null, "best");
+      box.append(el("div", "가장 가까운 충전소", "sub"), title(best));
+      $("result").append(box);
+      showDetail(box, best.station_id, types, speed);
+
+      if (rest.length) $("result").append(el("h4", "다른 후보"));
+      for (const s of rest) {
+        const det = el("details");
+        const sum = el("summary");
+        sum.append(title(s));
+        det.append(sum);
+        det.addEventListener("toggle", () => {
+          if (det.open && !det.dataset.loaded) {
+            det.dataset.loaded = "1";
+            showDetail(det, s.station_id, types, speed);
+          }
+        });
+        $("result").append(det);
+      }
+    }
+
+    // 시 → 구 → 로 → 세부주소: 위를 바꾸면 아래 선택은 비운다
+    $("city").addEventListener("change", () => {
+      fillSelect($("road"), [], "로 선택");
+      fillSelect($("detail"), [], "세부주소 선택");
+      fillSelect($("district"), $("city").value ? column(
+        "SELECT DISTINCT district FROM station_location WHERE city = :c ORDER BY district",
+        { ":c": $("city").value }) : [], "구 선택");
+    });
+    $("district").addEventListener("change", () => {
+      fillSelect($("detail"), [], "세부주소 선택");
+      fillSelect($("road"), $("district").value ? column(
+        `SELECT DISTINCT ${ROAD_SQL} AS road FROM station_location
+         WHERE city = :c AND district = :d ORDER BY road = '기타', road`,
+        { ":c": $("city").value, ":d": $("district").value }) : [], "로 선택");
+    });
+    $("road").addEventListener("change", () => {
+      fillSelect($("detail"), $("road").value ? column(
+        `SELECT DISTINCT detail FROM station_location
+         WHERE city = :c AND district = :d AND ${ROAD_SQL} = :r ORDER BY detail`,
+        { ":c": $("city").value, ":d": $("district").value, ":r": $("road").value }) : [], "세부주소 선택");
+    });
+    $("find").addEventListener("click", () => {
+      try { find(); } catch (e) { $("msg").textContent = `오류: ${e.message}`; }
+    });
+
+    loadDatabase().then(() => {
+      fillSelect($("city"), column("SELECT DISTINCT city FROM station_location ORDER BY city"), "시 선택");
+      for (const t of rows("SELECT type_id, type_name FROM charger_type ORDER BY type_id")) {
+        const label = el("label");
+        const box = el("input");
+        box.type = "checkbox";
+        box.value = t.type_id;
+        label.append(box, t.type_name);
+        $("types").append(label);
+      }
+      for (const s of column("SELECT DISTINCT charging_speed FROM charger WHERE charging_speed IS NOT NULL ORDER BY 1"))
+        $("speed").append(new Option(s, s));
+      $("find").disabled = false;
+      const [stations, chargers] = column(
+        "SELECT (SELECT COUNT(*) FROM charging_station) UNION ALL SELECT (SELECT COUNT(*) FROM charger)");
+      $("msg").textContent = `충전소 ${stations.toLocaleString()}곳 · 충전기 ${chargers.toLocaleString()}대 (주어진 데이터 기준)`;
+    }).catch((e) => ($("msg").textContent = `오류: ${e.message}`));
+
+    // 웹앱: 한 번 열면 화면·데이터를 저장해 두고 다음부터 인터넷 없이도 연다 (지원 안 되는 곳에선 그냥 넘어감)
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    }
+  }
+  </script>
+</body>
+</html>
